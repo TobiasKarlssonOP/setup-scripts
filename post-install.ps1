@@ -1,4 +1,5 @@
 # Run with:
+#   Unblock-File .\post-install.ps1
 #   Set-ExecutionPolicy RemoteSigned -Scope Process
 #   .\post-install.ps1
 #
@@ -85,6 +86,18 @@ $firefoxContainers = @(
     [ordered]@{ name = "Two"; icon = "tree";      color = "orange" }
 )
 
+# --- Taskbar (Windows 11 Pro/Enterprise) ---
+# Only these apps are pinned (left to right); default pins (Edge, Store, Explorer) are removed.
+# Shortcut = Start Menu .lnk file name (wildcards allowed), searched in the user and all-users Start Menu.
+$taskbarPins = @(
+    @{ Name = "Firefox";            Shortcut = "Firefox.lnk" },
+    @{ Name = "Visual Studio Code"; Shortcut = "Visual Studio Code.lnk" },
+    @{ Name = "1Password";          Shortcut = "1Password.lnk" },
+    @{ Name = "Burp Suite";         Shortcut = "Burp Suite Professional*.lnk" }
+)
+$hideTaskbarSearch  = $true
+$hideTaskbarWidgets = $true
+
 # ============================================================
 #  Winget exit codes
 # ============================================================
@@ -102,6 +115,7 @@ $installedPackages = [System.Collections.Generic.List[string]]::new()
 $skippedPackages   = [System.Collections.Generic.List[string]]::new()
 $failedPackages    = [System.Collections.Generic.List[string]]::new()
 $failedExtensions  = [System.Collections.Generic.List[string]]::new()
+$failedSettings    = [System.Collections.Generic.List[string]]::new()
 $rebootRequired    = $false
 
 $logFile = Join-Path $env:TEMP ("install-programs_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
@@ -270,6 +284,95 @@ else {
 }
 
 # ============================================================
+#  Configure taskbar
+# ============================================================
+Write-Section "Configuring taskbar"
+
+function Set-RegistryDword([string]$Path, [string]$Name, [int]$Value) {
+    if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+    Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type DWord -Force
+}
+
+try {
+    if ($hideTaskbarSearch) {
+        Set-RegistryDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 0
+        Write-Host "  Search box hidden." -ForegroundColor Green
+    }
+}
+catch {
+    Write-Warning "Failed to hide taskbar search: $_"
+    $failedSettings.Add("Hide taskbar search")
+}
+
+try {
+    if ($hideTaskbarWidgets) {
+        # Policy instead of the TaskbarDa user setting, which Windows blocks scripts from changing
+        Set-RegistryDword "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
+        Write-Host "  Widgets disabled." -ForegroundColor Green
+    }
+}
+catch {
+    Write-Warning "Failed to disable widgets: $_"
+    $failedSettings.Add("Hide taskbar widgets")
+}
+
+try {
+    $startMenuDirs = @(
+        (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+        (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
+    )
+    $pinXml = [System.Collections.Generic.List[string]]::new()
+    foreach ($pin in $taskbarPins) {
+        $lnk = Get-ChildItem -Path $startMenuDirs -Filter $pin.Shortcut -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $lnk) {
+            Write-Warning "Start Menu shortcut for $($pin.Name) not found - not pinned."
+            $failedSettings.Add("Taskbar pin: $($pin.Name)")
+            continue
+        }
+        $linkPath = $lnk.FullName.Replace($env:APPDATA, "%APPDATA%").Replace($env:ProgramData, "%ALLUSERSPROFILE%")
+        $pinXml.Add("        <taskbar:DesktopApp DesktopApplicationLinkPath=`"$([System.Security.SecurityElement]::Escape($linkPath))`" />")
+        Write-Host "  Pinning $($pin.Name)" -ForegroundColor Green
+    }
+
+    $layoutXml = @"
+<?xml version="1.0" encoding="utf-8"?>
+<LayoutModificationTemplate
+    xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"
+    xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"
+    xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"
+    xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"
+    Version="1">
+  <CustomTaskbarLayoutCollection PinListPlacement="Replace">
+    <defaultlayout:TaskbarLayout>
+      <taskbar:TaskbarPinList>
+$($pinXml -join "`r`n")
+      </taskbar:TaskbarPinList>
+    </defaultlayout:TaskbarLayout>
+  </CustomTaskbarLayoutCollection>
+</LayoutModificationTemplate>
+"@
+    $layoutDir  = Join-Path $env:ProgramData "post-install"
+    $layoutPath = Join-Path $layoutDir "TaskbarLayout.xml"
+    New-Item -ItemType Directory -Path $layoutDir -Force | Out-Null
+    [System.IO.File]::WriteAllText($layoutPath, $layoutXml, [System.Text.UTF8Encoding]::new($false))
+
+    # Same registry values as the "Start Layout" group policy
+    $explorerPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer"
+    if (-not (Test-Path $explorerPolicy)) { New-Item -Path $explorerPolicy -Force | Out-Null }
+    Set-ItemProperty -Path $explorerPolicy -Name "StartLayoutFile" -Value $layoutPath -Type ExpandString -Force
+    Set-RegistryDword $explorerPolicy "LockedStartLayout" 1
+    Write-Host "  Taskbar layout written to $layoutPath" -ForegroundColor Green
+}
+catch {
+    Write-Warning "Failed to configure taskbar pins: $_"
+    $failedSettings.Add("Taskbar pins")
+}
+
+# Restart Explorer so the taskbar picks up the changes (Windows relaunches it automatically)
+Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+
+# ============================================================
 #  Summary
 # ============================================================
 Write-Host ""
@@ -301,13 +404,20 @@ if ($failedExtensions.Count -gt 0) {
     $failedExtensions | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
 }
 
-if ($failedPackages.Count -eq 0 -and $failedExtensions.Count -eq 0) {
+if ($failedSettings.Count -gt 0) {
+    Write-Host ""
+    Write-Warning "The following taskbar settings could not be applied:"
+    $failedSettings | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+}
+
+if ($failedPackages.Count -eq 0 -and $failedExtensions.Count -eq 0 -and $failedSettings.Count -eq 0) {
     Write-Host ""
     Write-Host "All items installed successfully." -ForegroundColor Green
 }
 
 Write-Host ""
 Write-Host "Restart Firefox to apply extensions, FoxyProxy settings and containers." -ForegroundColor Yellow
+Write-Host "If the taskbar pins don't show yet, sign out and back in." -ForegroundColor Yellow
 Write-Host "Open a new terminal to use git, node, npm, code and pwsh." -ForegroundColor Yellow
 Write-Host "Log file: $logFile" -ForegroundColor DarkGray
 
