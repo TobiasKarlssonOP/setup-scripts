@@ -324,6 +324,8 @@ catch {
 try {
     if ($hideTaskbarTaskView) {
         Set-RegistryDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 0
+        # The user setting alone is not always honoured, so also set the machine policy
+        Set-RegistryDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "HideTaskViewButton" 1
         Write-Host "  Task View button hidden." -ForegroundColor Green
     }
 }
@@ -337,6 +339,9 @@ try {
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
         (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
     )
+    # Everything shown in Start's "All apps" list (Name + AUMID in Path), incl. MSIX apps
+    $appsFolder = @((New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').Items() |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; Path = $_.Path } })
     $pinXml = [System.Collections.Generic.List[string]]::new()
     foreach ($pin in $taskbarPins) {
         $lnk = Get-ChildItem -Path $startMenuDirs -Filter $pin.Shortcut -Recurse -ErrorAction SilentlyContinue |
@@ -347,16 +352,25 @@ try {
             Write-Host "  Pinning $($pin.Name)" -ForegroundColor Green
             continue
         }
-        # No .lnk (e.g. MSIX/Store-packaged apps like 1Password) - pin by App User Model ID instead
-        $startApp = Get-StartApps -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like ($pin.Shortcut -replace '\.lnk$', '') } |
-            Select-Object -First 1
+        # No .lnk (e.g. MSIX apps like 1Password) - pin by App User Model ID from the Apps folder.
+        # Shell.Application is used instead of Get-StartApps, which is unreliable in pwsh 7.
+        $appName = $pin.Shortcut -replace '\.lnk$', ''
+        $startApp = $appsFolder | Where-Object { $_.Name -like $appName } | Select-Object -First 1
         if ($startApp) {
-            $pinXml.Add("        <taskbar:DesktopApp DesktopApplicationID=`"$([System.Security.SecurityElement]::Escape($startApp.AppID))`" />")
-            Write-Host "  Pinning $($pin.Name) ($($startApp.AppID))" -ForegroundColor Green
+            $aumid = [System.Security.SecurityElement]::Escape($startApp.Path)
+            # Packaged apps (AUMID "PackageFamilyName!AppId") need a UWA element
+            if ($startApp.Path -match '^[^\\]+_[a-z0-9]{13}!') {
+                $pinXml.Add("        <taskbar:UWA AppUserModelID=`"$aumid`" />")
+            } else {
+                $pinXml.Add("        <taskbar:DesktopApp DesktopApplicationID=`"$aumid`" />")
+            }
+            Write-Host "  Pinning $($pin.Name) ($($startApp.Path))" -ForegroundColor Green
             continue
         }
+        $similar = $appsFolder | Where-Object { $_.Name -like "*$($pin.Name.Split(' ')[0])*" } |
+            ForEach-Object { "$($_.Name) [$($_.Path)]" }
         Write-Warning "Start Menu entry for $($pin.Name) not found - not pinned."
+        if ($similar) { Write-Host "    Similar entries: $($similar -join '; ')" -ForegroundColor DarkGray }
         $failedSettings.Add("Taskbar pin: $($pin.Name)")
     }
 
