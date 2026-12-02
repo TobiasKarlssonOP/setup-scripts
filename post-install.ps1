@@ -1,6 +1,6 @@
 # Run with:
 #   Set-ExecutionPolicy RemoteSigned -Scope Process
-#   .\install-programs.ps1
+#   .\post-install.ps1
 #
 # Works in both Windows PowerShell 5.1 and PowerShell 7 (pwsh).
 
@@ -44,7 +44,9 @@ $wingetPackages = @(
     @{ Name = "Mozilla Firefox";          Id = "Mozilla.Firefox" },
     @{ Name = "Slack";                    Id = "SlackTechnologies.Slack" },
     @{ Name = "Microsoft Teams";          Id = "Microsoft.Teams" },
-    @{ Name = "Microsoft Office";         Id = "Microsoft.Office"; Interactive = $true }
+    # Office must not be Interactive: winget only passes "/configure <xml>" to the
+    # Office Deployment Tool in silent mode; without it setup.exe exits with -1.
+    @{ Name = "Microsoft Office";         Id = "Microsoft.Office" }
 )
 
 # --- Firefox extensions ---
@@ -53,6 +55,32 @@ $wingetPackages = @(
 $firefoxExtensions = @(
     @{ Name = "FoxyProxy Standard";               Id = "foxyproxy@eric.h.jung";   Url = "https://addons.mozilla.org/firefox/downloads/latest/foxyproxy-standard/latest.xpi" },
     @{ Name = "Firefox Multi-Account Containers"; Id = "@testpilot-containers";   Url = "https://addons.mozilla.org/firefox/downloads/latest/multi-account-containers/latest.xpi" }
+)
+
+# --- FoxyProxy configuration (managed via policy; options page becomes read-only) ---
+# Proxies can still be switched from the toolbar popup. mode: "disable", "pattern" or "<hostname>:<port>".
+$foxyProxyConfig = [ordered]@{
+    mode = "disable"
+    data = @(
+        [ordered]@{
+            active   = $true
+            title    = "Burp Suite"
+            type     = "http"
+            hostname = "127.0.0.1"
+            port     = "8080"
+            proxyDNS = $true
+            color    = "#ff6633"
+        }
+    )
+}
+
+# --- Firefox containers ---
+# icon:  fingerprint, briefcase, dollar, cart, vacation, gift, food, fruit, pet, tree, chill, circle, fence
+# color: blue, cyan, green, yellow, orange, red, pink, purple, gray
+$firefoxContainers = @(
+    [ordered]@{ name = "OP";  icon = "briefcase"; color = "cyan" },
+    [ordered]@{ name = "One"; icon = "circle";    color = "green" },
+    [ordered]@{ name = "Two"; icon = "tree";      color = "orange" }
 )
 
 # ============================================================
@@ -185,7 +213,15 @@ if ($firefoxDir) {
                 install_url       = $ext.Url
             }
         }
-        $policies = [ordered]@{ policies = [ordered]@{ ExtensionSettings = $extensionSettings } }
+        $policies = [ordered]@{
+            policies = [ordered]@{
+                ExtensionSettings = $extensionSettings
+                "3rdparty"        = [ordered]@{
+                    Extensions = [ordered]@{ "foxyproxy@eric.h.jung" = $foxyProxyConfig }
+                }
+                Containers        = [ordered]@{ Default = $firefoxContainers }
+            }
+        }
 
         # Write UTF-8 without BOM (Firefox's policy parser does not accept a BOM)
         $json = $policies | ConvertTo-Json -Depth 10
@@ -193,6 +229,32 @@ if ($firefoxDir) {
 
         foreach ($ext in $firefoxExtensions) {
             Write-Host "  $($ext.Name) will be installed on next Firefox start." -ForegroundColor Green
+        }
+        Write-Host "  FoxyProxy 'Burp Suite' proxy configured." -ForegroundColor Green
+
+        # The Containers policy only seeds profiles without a containers.json, so existing
+        # profiles get their containers.json reset (backed up). A marker file records the
+        # applied container set so re-runs don't reset again.
+        $containerSignature = ($firefoxContainers | ForEach-Object { "$($_.name)/$($_.icon)/$($_.color)" }) -join "|"
+        $profilesDir = Join-Path $env:APPDATA "Mozilla\Firefox\Profiles"
+        $staleFiles = @(Get-ChildItem -Path $profilesDir -Filter "containers.json" -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $marker = Join-Path $_.DirectoryName "post-install-containers.txt"
+                -not ((Test-Path $marker) -and (Get-Content $marker -Raw).Trim() -eq $containerSignature)
+            })
+
+        if ($staleFiles.Count -gt 0 -and (Get-Process -Name firefox -ErrorAction SilentlyContinue)) {
+            Write-Warning "Firefox is running - containers in existing profiles were not updated. Close Firefox and re-run the script."
+            $failedExtensions.Add("Firefox containers (Firefox was running)")
+        }
+        else {
+            foreach ($file in $staleFiles) {
+                $backupPath = "$($file.FullName).$(Get-Date -Format 'yyyyMMdd_HHmmss').bak"
+                Move-Item $file.FullName $backupPath -Force
+                Set-Content -Path (Join-Path $file.DirectoryName "post-install-containers.txt") -Value $containerSignature
+                Write-Host "  Reset containers in profile $($file.Directory.Name) (backup: $backupPath)" -ForegroundColor DarkGray
+            }
+            Write-Host "  Containers configured: $(($firefoxContainers | ForEach-Object { $_.name }) -join ', ')" -ForegroundColor Green
         }
     }
     catch {
@@ -243,9 +305,7 @@ if ($failedPackages.Count -eq 0 -and $failedExtensions.Count -eq 0) {
 }
 
 Write-Host ""
-Write-Host "Manual step - FoxyProxy -> Burp Suite proxy:" -ForegroundColor Yellow
-Write-Host "  Open FoxyProxy options > Proxies > Add: Type HTTP, Hostname 127.0.0.1, Port 8080, Title 'Burp Suite'." -ForegroundColor Yellow
-Write-Host ""
+Write-Host "Restart Firefox to apply extensions, FoxyProxy settings and containers." -ForegroundColor Yellow
 Write-Host "Open a new terminal to use git, node, npm, code and pwsh." -ForegroundColor Yellow
 Write-Host "Log file: $logFile" -ForegroundColor DarkGray
 
