@@ -54,6 +54,39 @@ $wingetPackages = @(
     @{ Name = "Microsoft Office";         Id = "Microsoft.Office" }
 )
 
+# --- Bundled apps to uninstall ---
+# Exact package names only: do not use broad wildcards that could match Windows components.
+# Removes apps (and their app data) from this account and provisioning for future accounts.
+# Existing accounts are not changed. Game Bar removal also removes its recording features.
+$bloatwarePackageNames = @(
+    "Microsoft.MicrosoftSolitaireCollection",
+    "Microsoft.MicrosoftMahjong",
+    "Microsoft.MicrosoftJigsaw",
+    "Microsoft.MicrosoftSudoku",
+    "Microsoft.MicrosoftMinesweeper",
+    "Microsoft.MicrosoftTreasureHunt",
+    "king.com.CandyCrushSaga",
+    "king.com.CandyCrushSodaSaga",
+    "king.com.CandyCrushFriends",
+    "king.com.BubbleWitch3Saga",
+    "7EE7776C.LinkedInforWindows",
+    "Microsoft.XboxApp",
+    "Microsoft.GamingApp",
+    "Microsoft.XboxGamingOverlay",
+    "Microsoft.XboxGameOverlay",
+    "Microsoft.Xbox.TCUI",
+    "Microsoft.XboxIdentityProvider",
+    "Microsoft.XboxSpeechToTextOverlay",
+    "Clipchamp.Clipchamp",
+    "Microsoft.BingNews",
+    "Microsoft.BingWeather",
+    "Microsoft.Getstarted",
+    "Microsoft.WindowsFeedbackHub",
+    "Microsoft.Microsoft3DViewer",
+    "Microsoft.MSPaint", # Legacy Paint 3D; modern Paint is Microsoft.Paint.
+    "Microsoft.MixedReality.Portal"
+)
+
 # --- Firefox extensions ---
 # Installed silently via Firefox enterprise policy (policies.json) on next Firefox start.
 # Id = the add-on's extension ID (shown on about:support / about:debugging after a manual install).
@@ -127,6 +160,9 @@ $skippedPackages   = [System.Collections.Generic.List[string]]::new()
 $failedPackages    = [System.Collections.Generic.List[string]]::new()
 $failedExtensions  = [System.Collections.Generic.List[string]]::new()
 $failedSettings    = [System.Collections.Generic.List[string]]::new()
+$removedApps       = [System.Collections.Generic.List[string]]::new()
+$deprovisionedApps = [System.Collections.Generic.List[string]]::new()
+$failedAppRemovals = [System.Collections.Generic.List[string]]::new()
 $rebootRequired    = $false
 
 $logFile = Join-Path $env:TEMP ("install-programs_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
@@ -154,6 +190,50 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
 
 Write-Section "Updating winget sources"
 winget source update --disable-interactivity | Out-Null
+
+# ============================================================
+#  Remove selected bundled apps
+# ============================================================
+Write-Section "Removing bundled apps"
+try {
+    $bundledApps = @(Get-AppxPackage -ErrorAction Stop |
+        Where-Object { $_.Name -in $bloatwarePackageNames })
+    foreach ($app in $bundledApps) {
+        try {
+            Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
+            $removedApps.Add($app.Name)
+            Write-Host "  Removed $($app.Name) from this account." -ForegroundColor Green
+        }
+        catch {
+            Write-Warning "Failed to remove $($app.Name) from this account: $_"
+            $failedAppRemovals.Add("Current account: $($app.Name)")
+        }
+    }
+}
+catch {
+    Write-Warning "Failed to list installed bundled apps: $_"
+    $failedAppRemovals.Add("Installed app inventory")
+}
+
+try {
+    $provisionedApps = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop |
+        Where-Object { $_.DisplayName -in $bloatwarePackageNames })
+    foreach ($app in $provisionedApps) {
+        try {
+            Remove-AppxProvisionedPackage -Online -PackageName $app.PackageName -ErrorAction Stop | Out-Null
+            $deprovisionedApps.Add($app.DisplayName)
+            Write-Host "  Removed $($app.DisplayName) provisioning for future accounts." -ForegroundColor Green
+        }
+        catch {
+            Write-Warning "Failed to remove provisioning for $($app.DisplayName): $_"
+            $failedAppRemovals.Add("Future accounts: $($app.DisplayName)")
+        }
+    }
+}
+catch {
+    Write-Warning "Failed to list provisioned bundled apps: $_"
+    $failedAppRemovals.Add("Provisioned app inventory")
+}
 
 # ============================================================
 #  Install winget packages (sequential)
@@ -520,9 +600,27 @@ if ($failedSettings.Count -gt 0) {
     $failedSettings | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
 }
 
-if ($failedPackages.Count -eq 0 -and $failedExtensions.Count -eq 0 -and $failedSettings.Count -eq 0) {
+if ($removedApps.Count -gt 0) {
     Write-Host ""
-    Write-Host "All items installed successfully." -ForegroundColor Green
+    Write-Host "Bundled apps removed from this account:" -ForegroundColor Green
+    $removedApps | ForEach-Object { Write-Host "  - $_" -ForegroundColor Green }
+}
+
+if ($deprovisionedApps.Count -gt 0) {
+    Write-Host ""
+    Write-Host "Bundled app provisioning removed for future accounts:" -ForegroundColor Green
+    $deprovisionedApps | ForEach-Object { Write-Host "  - $_" -ForegroundColor Green }
+}
+
+if ($failedAppRemovals.Count -gt 0) {
+    Write-Host ""
+    Write-Warning "The following bundled apps could not be removed:"
+    $failedAppRemovals | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+}
+
+if ($failedPackages.Count -eq 0 -and $failedExtensions.Count -eq 0 -and $failedSettings.Count -eq 0 -and $failedAppRemovals.Count -eq 0) {
+    Write-Host ""
+    Write-Host "All setup steps completed successfully." -ForegroundColor Green
 }
 
 Write-Host ""
