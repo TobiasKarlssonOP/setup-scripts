@@ -89,10 +89,16 @@ $firefoxContainers = @(
     [ordered]@{ name = "Two"; icon = "tree";      color = "orange" }
 )
 
+# --- Firefox bookmarks toolbar (shown always) ---
+$firefoxBookmarks = @(
+    [ordered]@{ Title = "Outlook";                      URL = "https://outlook.office.com/mail/" },
+    [ordered]@{ Title = "Burp Suite - Account/Licence"; URL = "https://portswigger.net/users" }
+)
+
 # --- Taskbar (Windows 11 Pro/Enterprise) ---
 # Only these apps are pinned (left to right); default pins (Edge, Store, Explorer) are removed.
 # Shortcut = Start Menu .lnk file name (wildcards allowed), searched in the user and all-users Start Menu.
-# If no .lnk exists (MSIX apps), the name without ".lnk" is matched against Get-StartApps instead.
+# If no .lnk exists (MSIX apps), the name without ".lnk" is matched against Start's app list instead.
 $taskbarPins = @(
     @{ Name = "Firefox";            Shortcut = "Firefox.lnk" },
     @{ Name = "Visual Studio Code"; Shortcut = "Visual Studio Code.lnk" },
@@ -232,6 +238,8 @@ if ($firefoxDir) {
             $extensionSettings[$ext.Id] = [ordered]@{
                 installation_mode = "normal_installed"
                 install_url       = $ext.Url
+                # Pin the button to the toolbar on install (existing installs are handled below)
+                default_area      = "navbar"
             }
         }
         $policies = [ordered]@{
@@ -241,6 +249,10 @@ if ($firefoxDir) {
                     Extensions = [ordered]@{ "foxyproxy@eric.h.jung" = $foxyProxyConfig }
                 }
                 Containers        = [ordered]@{ Default = $firefoxContainers }
+                DisplayBookmarksToolbar = "always"
+                Bookmarks         = @($firefoxBookmarks | ForEach-Object {
+                    [ordered]@{ Title = $_.Title; URL = $_.URL; Placement = "toolbar" }
+                })
             }
         }
 
@@ -252,6 +264,7 @@ if ($firefoxDir) {
             Write-Host "  $($ext.Name) will be installed on next Firefox start." -ForegroundColor Green
         }
         Write-Host "  FoxyProxy 'Burp Suite' proxy configured." -ForegroundColor Green
+        Write-Host "  Bookmarks toolbar: $(($firefoxBookmarks | ForEach-Object { $_.Title }) -join ', ')" -ForegroundColor Green
 
         # The Containers policy only seeds profiles without a containers.json, so existing
         # profiles get their containers.json reset (backed up). A marker file records the
@@ -276,6 +289,64 @@ if ($firefoxDir) {
                 Write-Host "  Reset containers in profile $($file.Directory.Name) (backup: $backupPath)" -ForegroundColor DarkGray
             }
             Write-Host "  Containers configured: $(($firefoxContainers | ForEach-Object { $_.name }) -join ', ')" -ForegroundColor Green
+        }
+
+        # default_area only pins add-ons when they are first installed, so add-ons already
+        # installed in existing profiles are pinned by editing the saved toolbar layout
+        # (browser.uiCustomization.state in prefs.js). Firefox rewrites prefs.js on exit,
+        # so this requires Firefox to be closed.
+        # Button widget ID = extension ID lowercased, other chars -> "_", + "-browser-action".
+        $pinWidgetIds = @($firefoxExtensions | ForEach-Object { ($_.Id.ToLower() -replace '[^a-z0-9_-]', '_') + '-browser-action' })
+        $prefsFiles = @(Get-ChildItem -Path $profilesDir -Filter "prefs.js" -Recurse -Depth 1 -ErrorAction SilentlyContinue)
+        $uiStatePattern = 'user_pref\("browser\.uiCustomization\.state",\s*"((?:[^"\\]|\\.)*)"\);'
+
+        if ($prefsFiles.Count -gt 0 -and (Get-Process -Name firefox -ErrorAction SilentlyContinue)) {
+            Write-Warning "Firefox is running - add-on buttons in existing profiles were not pinned. Close Firefox and re-run the script."
+            $failedExtensions.Add("Firefox toolbar pins (Firefox was running)")
+        }
+        else {
+            foreach ($prefsFile in $prefsFiles) {
+                try {
+                    $prefs = [System.IO.File]::ReadAllText($prefsFile.FullName)
+                    $match = [regex]::Match($prefs, $uiStatePattern)
+                    # No saved layout = Firefox defaults, where default_area applies on install
+                    if (-not $match.Success) { continue }
+
+                    $stateJson = [regex]::Replace($match.Groups[1].Value, '\\(.)', {
+                        param($m) if ($m.Groups[1].Value -eq 'n') { "`n" } else { $m.Groups[1].Value }
+                    })
+                    $state = $stateJson | ConvertFrom-Json
+                    if (-not $state.placements -or $null -eq $state.placements.'nav-bar') { continue }
+
+                    $missing = @($pinWidgetIds | Where-Object { @($state.placements.'nav-bar') -notcontains $_ })
+                    if ($missing.Count -eq 0) { continue }
+
+                    # Move the buttons out of the extensions menu (or any other area) into the
+                    # toolbar, just before the puzzle-piece extensions button
+                    foreach ($area in @($state.placements.PSObject.Properties)) {
+                        $area.Value = @($area.Value | Where-Object { $missing -notcontains $_ })
+                    }
+                    $navBar = [System.Collections.Generic.List[object]]::new()
+                    foreach ($item in $state.placements.'nav-bar') { $navBar.Add($item) }
+                    $insertAt = $navBar.IndexOf('unified-extensions-button')
+                    if ($insertAt -lt 0) { $insertAt = $navBar.Count }
+                    $navBar.InsertRange($insertAt, [object[]]$missing)
+                    $state.placements.'nav-bar' = $navBar.ToArray()
+
+                    $escaped = ($state | ConvertTo-Json -Depth 10 -Compress).Replace('\', '\\').Replace('"', '\"')
+                    $newPref = 'user_pref("browser.uiCustomization.state", "' + $escaped + '");'
+                    $backupPath = "$($prefsFile.FullName).$(Get-Date -Format 'yyyyMMdd_HHmmss').bak"
+                    Copy-Item $prefsFile.FullName $backupPath -Force
+                    $prefs = $prefs.Substring(0, $match.Index) + $newPref + $prefs.Substring($match.Index + $match.Length)
+                    [System.IO.File]::WriteAllText($prefsFile.FullName, $prefs, [System.Text.UTF8Encoding]::new($false))
+                    Write-Host "  Pinned add-on buttons in profile $($prefsFile.Directory.Name) (backup: $backupPath)" -ForegroundColor DarkGray
+                }
+                catch {
+                    Write-Warning "Failed to pin add-on buttons in profile $($prefsFile.Directory.Name): $_"
+                    $failedExtensions.Add("Firefox toolbar pins ($($prefsFile.Directory.Name))")
+                }
+            }
+            Write-Host "  Add-on buttons pinned to the toolbar." -ForegroundColor Green
         }
     }
     catch {
