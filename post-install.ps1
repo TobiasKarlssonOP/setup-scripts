@@ -44,6 +44,9 @@ $wingetPackages = @(
     @{ Name = "Burp Suite Professional";  Id = "PortSwigger.BurpSuite.Professional" },
     @{ Name = "Mozilla Firefox";          Id = "Mozilla.Firefox" },
     @{ Name = "JetBrains Toolbox";        Id = "JetBrains.Toolbox" },
+    # Toolbox has no CLI for installing IDEs, so IntelliJ is installed directly.
+    # Since 2025.3 IntelliJ IDEA is a single unified product (Ultimate with subscription).
+    @{ Name = "IntelliJ IDEA";            Id = "JetBrains.IntelliJIDEA" },
     @{ Name = "Slack";                    Id = "SlackTechnologies.Slack" },
     @{ Name = "Microsoft Teams";          Id = "Microsoft.Teams" },
     # Office must not be Interactive: winget only passes "/configure <xml>" to the
@@ -89,6 +92,7 @@ $firefoxContainers = @(
 # --- Taskbar (Windows 11 Pro/Enterprise) ---
 # Only these apps are pinned (left to right); default pins (Edge, Store, Explorer) are removed.
 # Shortcut = Start Menu .lnk file name (wildcards allowed), searched in the user and all-users Start Menu.
+# If no .lnk exists (MSIX apps), the name without ".lnk" is matched against Get-StartApps instead.
 $taskbarPins = @(
     @{ Name = "Firefox";            Shortcut = "Firefox.lnk" },
     @{ Name = "Visual Studio Code"; Shortcut = "Visual Studio Code.lnk" },
@@ -97,6 +101,7 @@ $taskbarPins = @(
 )
 $hideTaskbarSearch  = $true
 $hideTaskbarWidgets = $true
+$hideTaskbarTaskView = $true
 
 # ============================================================
 #  Winget exit codes
@@ -317,6 +322,17 @@ catch {
 }
 
 try {
+    if ($hideTaskbarTaskView) {
+        Set-RegistryDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 0
+        Write-Host "  Task View button hidden." -ForegroundColor Green
+    }
+}
+catch {
+    Write-Warning "Failed to hide Task View button: $_"
+    $failedSettings.Add("Hide Task View button")
+}
+
+try {
     $startMenuDirs = @(
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
         (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
@@ -325,14 +341,23 @@ try {
     foreach ($pin in $taskbarPins) {
         $lnk = Get-ChildItem -Path $startMenuDirs -Filter $pin.Shortcut -Recurse -ErrorAction SilentlyContinue |
             Select-Object -First 1
-        if (-not $lnk) {
-            Write-Warning "Start Menu shortcut for $($pin.Name) not found - not pinned."
-            $failedSettings.Add("Taskbar pin: $($pin.Name)")
+        if ($lnk) {
+            $linkPath = $lnk.FullName.Replace($env:APPDATA, "%APPDATA%").Replace($env:ProgramData, "%ALLUSERSPROFILE%")
+            $pinXml.Add("        <taskbar:DesktopApp DesktopApplicationLinkPath=`"$([System.Security.SecurityElement]::Escape($linkPath))`" />")
+            Write-Host "  Pinning $($pin.Name)" -ForegroundColor Green
             continue
         }
-        $linkPath = $lnk.FullName.Replace($env:APPDATA, "%APPDATA%").Replace($env:ProgramData, "%ALLUSERSPROFILE%")
-        $pinXml.Add("        <taskbar:DesktopApp DesktopApplicationLinkPath=`"$([System.Security.SecurityElement]::Escape($linkPath))`" />")
-        Write-Host "  Pinning $($pin.Name)" -ForegroundColor Green
+        # No .lnk (e.g. MSIX/Store-packaged apps like 1Password) - pin by App User Model ID instead
+        $startApp = Get-StartApps -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like ($pin.Shortcut -replace '\.lnk$', '') } |
+            Select-Object -First 1
+        if ($startApp) {
+            $pinXml.Add("        <taskbar:DesktopApp DesktopApplicationID=`"$([System.Security.SecurityElement]::Escape($startApp.AppID))`" />")
+            Write-Host "  Pinning $($pin.Name) ($($startApp.AppID))" -ForegroundColor Green
+            continue
+        }
+        Write-Warning "Start Menu entry for $($pin.Name) not found - not pinned."
+        $failedSettings.Add("Taskbar pin: $($pin.Name)")
     }
 
     $layoutXml = @"
