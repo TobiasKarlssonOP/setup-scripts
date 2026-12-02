@@ -42,6 +42,7 @@ $wingetPackages = @(
     @{ Name = "1Password";                Id = "AgileBits.1Password" },
     @{ Name = "Burp Suite Professional";  Id = "PortSwigger.BurpSuite.Professional" },
     @{ Name = "Mozilla Firefox";          Id = "Mozilla.Firefox" },
+    @{ Name = "JetBrains Toolbox";        Id = "JetBrains.Toolbox" },
     @{ Name = "Slack";                    Id = "SlackTechnologies.Slack" },
     @{ Name = "Microsoft Teams";          Id = "Microsoft.Teams" },
     # Office must not be Interactive: winget only passes "/configure <xml>" to the
@@ -54,7 +55,8 @@ $wingetPackages = @(
 # Id = the add-on's extension ID (shown on about:support / about:debugging after a manual install).
 $firefoxExtensions = @(
     @{ Name = "FoxyProxy Standard";               Id = "foxyproxy@eric.h.jung";   Url = "https://addons.mozilla.org/firefox/downloads/latest/foxyproxy-standard/latest.xpi" },
-    @{ Name = "Firefox Multi-Account Containers"; Id = "@testpilot-containers";   Url = "https://addons.mozilla.org/firefox/downloads/latest/multi-account-containers/latest.xpi" }
+    @{ Name = "Firefox Multi-Account Containers"; Id = "@testpilot-containers";   Url = "https://addons.mozilla.org/firefox/downloads/latest/multi-account-containers/latest.xpi" },
+    @{ Name = "1Password";                        Id = "{d634138d-c276-4fc8-924b-40a0ea21d284}"; Url = "https://addons.mozilla.org/firefox/downloads/latest/1password-x-password-manager/latest.xpi" }
 )
 
 # --- FoxyProxy configuration (managed via policy; options page becomes read-only) ---
